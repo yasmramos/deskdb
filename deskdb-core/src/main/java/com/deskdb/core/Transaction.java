@@ -284,81 +284,94 @@ public class Transaction implements AutoCloseable {
     }
 
     /**
-     * Recovers the database state from the WAL.
-     * Applies all committed transactions that were not yet persisted to the main data file.
+     * Recovers the database state from the WAL by replaying every committed
+     * transaction that has not been checkpointed to the main data file.
+     *
+     * <p>Transactions are replayed in ascending transaction-id order so that
+     * an operation from a later transaction (for example an UPDATE) sees the
+     * rows written by an earlier one. Row ids recorded in the WAL are
+     * preserved, which keeps recovery idempotent and consistent with any
+     * UPDATE/DELETE entries that reference the same rows.</p>
+     *
+     * @return the number of row operations applied
      */
-    public static void recover(DeskDB db, Path walPath) throws IOException {
+    public static int recover(DeskDB db, Path walPath) throws IOException {
         logger.info("Starting recovery from WAL: {}", walPath);
-        
+
         if (!Files.exists(walPath)) {
             logger.info("No WAL file found, skipping recovery");
-            return;
+            return 0;
         }
-        
+
         List<Wal.WalEntry> entries = Wal.recover(walPath);
-        
+
         if (entries.isEmpty()) {
             logger.info("No pending entries to recover");
-            return;
+            return 0;
         }
-        
-        // Group entries by transaction
-        Map<Long, List<Wal.WalEntry>> transactions = new HashMap<>();
+
+        // Group entries by transaction and replay in ascending id order.
+        Map<Long, List<Wal.WalEntry>> transactions = new java.util.TreeMap<>();
         for (Wal.WalEntry entry : entries) {
             transactions.computeIfAbsent(entry.transactionId, k -> new ArrayList<>()).add(entry);
         }
-        
-        // Apply transactions in order
+
+        int applied = 0;
         for (Map.Entry<Long, List<Wal.WalEntry>> txEntry : transactions.entrySet()) {
             long txId = txEntry.getKey();
             logger.info("Replaying transaction {}", txId);
-            
+
             for (Wal.WalEntry entry : txEntry.getValue()) {
-                try {
-                    Table table = db.getTable(entry.tableName);
-                    if (table == null) {
-                        logger.warn("Table {} not found during recovery", entry.tableName);
-                        continue;
+                Table table = db.getTableOrNull(entry.tableName);
+                if (table == null) {
+                    logger.warn("Table {} not found during recovery; skipping {} entry",
+                            entry.tableName, entry.operation);
+                    continue;
+                }
+
+                switch (entry.operation) {
+                    case INSERT: {
+                        Map<String, Object> insertData = com.deskdb.util.Serializer.deserialize(entry.data);
+                        long rowId = Long.parseLong(entry.key);
+                        table.insertWithId(rowId, insertData);
+                        applied++;
+                        logger.debug("Recovered INSERT: table={}, rowId={}", entry.tableName, rowId);
+                        break;
                     }
-                    
-                    switch (entry.operation) {
-                        case INSERT:
-                            Map<String, Object> insertData = com.deskdb.util.Serializer.deserialize(entry.data);
-                            Row insertRow = new Row(0, insertData);
-                            table.insert(insertRow);
-                            logger.debug("Recovered INSERT: table={}, key={}", entry.tableName, entry.key);
-                            break;
-                            
-                        case UPDATE:
-                            Map<String, Object> updateData = com.deskdb.util.Serializer.deserialize(entry.data);
-                            long rowId = Long.parseLong(entry.key);
-                            // Update existing row
-                            Map<Long, Row> tableData = table.getData();
-                            Row existingRow = tableData.get(rowId);
-                            if (existingRow != null) {
-                                Row newRow = new Row(rowId, updateData);
-                                tableData.put(rowId, newRow);
-                            }
-                            logger.debug("Recovered UPDATE: table={}, key={}", entry.tableName, entry.key);
-                            break;
-                            
-                        case DELETE:
-                            long deleteRowId = Long.parseLong(entry.key);
-                            table.delete(deleteRowId);
-                            logger.debug("Recovered DELETE: table={}, key={}", entry.tableName, entry.key);
-                            break;
-                            
-                        default:
-                            logger.debug("Skipping non-data operation: {}", entry.operation);
+
+                    case UPDATE: {
+                        Map<String, Object> updateData = com.deskdb.util.Serializer.deserialize(entry.data);
+                        long rowId = Long.parseLong(entry.key);
+                        if (table.getData().containsKey(rowId)) {
+                            table.update(rowId, updateData);
+                        } else {
+                            // The row's INSERT was already checkpointed; recreate it
+                            // so the update is not silently lost.
+                            table.insertWithId(rowId, updateData);
+                        }
+                        applied++;
+                        logger.debug("Recovered UPDATE: table={}, rowId={}", entry.tableName, rowId);
+                        break;
                     }
-                } catch (IOException e) {
-                    logger.error("Error replaying entry: {}", e.getMessage());
-                    throw e; // Rethrow so the caller can handle it
+
+                    case DELETE: {
+                        long rowId = Long.parseLong(entry.key);
+                        if (table.getData().containsKey(rowId)) {
+                            table.delete(rowId);
+                            applied++;
+                        }
+                        logger.debug("Recovered DELETE: table={}, rowId={}", entry.tableName, rowId);
+                        break;
+                    }
+
+                    default:
+                        logger.debug("Skipping non-data operation: {}", entry.operation);
                 }
             }
         }
-        
-        logger.info("Recovery completed successfully");
+
+        logger.info("Recovery completed: {} row operations applied", applied);
+        return applied;
     }
     
     /**

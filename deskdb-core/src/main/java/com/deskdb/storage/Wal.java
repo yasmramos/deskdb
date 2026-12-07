@@ -236,6 +236,12 @@ public class Wal implements AutoCloseable {
         flushLock.lock();
         try {
             if (writeBuffer.isEmpty() && pendingOperations.get() == 0) {
+                // Nothing new to write. A SAFE commit can still be waiting if its
+                // promise was registered just after the entry covering it was
+                // flushed. Everything is already durable at this point, so
+                // complete those promises instead of stalling until the 30s
+                // timeout waiting for a flush that never has new work.
+                completeSafePromises(null);
                 return;
             }
             
@@ -247,6 +253,7 @@ public class Wal implements AutoCloseable {
             }
             
             if (batch.isEmpty()) {
+                completeSafePromises(null);
                 return;
             }
             
@@ -264,22 +271,31 @@ public class Wal implements AutoCloseable {
             
             // Complete all SAFE commit promises that were included in this flush
             // All commits enqueued before this fsync are now durable
-            SafeCommitPromise promise;
-            while ((promise = safeCommitPromises.poll()) != null) {
-                promise.future.complete(null);
-            }
-            
+            completeSafePromises(null);
+
             logger.debug("Flushed {} entries to WAL (total pending: {})", batch.size(), pendingOperations.get());
-            
+
         } catch (IOException e) {
             logger.error("Error in flush cycle: {}", e.getMessage());
             // Fail any pending SAFE promises
-            SafeCommitPromise promise;
-            while ((promise = safeCommitPromises.poll()) != null) {
-                promise.future.completeExceptionally(e);
-            }
+            completeSafePromises(e);
         } finally {
             flushLock.unlock();
+        }
+    }
+
+    /**
+     * Completes every pending SAFE commit promise, either successfully or with
+     * the given failure. Callers must hold {@link #flushLock}.
+     */
+    private void completeSafePromises(Throwable error) {
+        SafeCommitPromise promise;
+        while ((promise = safeCommitPromises.poll()) != null) {
+            if (error == null) {
+                promise.future.complete(null);
+            } else {
+                promise.future.completeExceptionally(error);
+            }
         }
     }
     
@@ -372,7 +388,7 @@ public class Wal implements AutoCloseable {
         while (channel.position() < channel.size()) {
             try {
                 ByteBuffer buffer = ByteBuffer.allocate(4);
-                int bytesRead = channel.read(buffer);
+                int bytesRead = readFully(buffer);
                 
                 // Check if we read less than 4 bytes (EOF or corruption)
                 if (bytesRead < 4) {
@@ -389,7 +405,7 @@ public class Wal implements AutoCloseable {
                 }
                 
                 ByteBuffer entryBuffer = ByteBuffer.allocate(entryLength);
-                int entryBytesRead = channel.read(entryBuffer);
+                int entryBytesRead = readFully(entryBuffer);
                 
                 // Verify we read the complete entry
                 if (entryBytesRead != entryLength) {
@@ -418,6 +434,26 @@ public class Wal implements AutoCloseable {
         return entries;
     }
     
+    /**
+     * Reads until {@code buffer} is full or the channel reaches EOF.
+     * A single {@link FileChannel#read(ByteBuffer)} call is not guaranteed to
+     * fill the buffer, so recovery must loop to avoid treating a short read as
+     * corruption.
+     *
+     * @return the number of bytes read
+     */
+    private int readFully(ByteBuffer buffer) throws IOException {
+        int total = 0;
+        while (buffer.hasRemaining()) {
+            int read = channel.read(buffer);
+            if (read < 0) {
+                break;
+            }
+            total += read;
+        }
+        return total;
+    }
+
     /**
      * Truncates the WAL (after a successful checkpoint).
      * Waits for the buffer to drain completely before truncating.
@@ -465,11 +501,8 @@ public class Wal implements AutoCloseable {
             try {
                 doFlushCycle(false);
                 
-                // Complete any remaining SAFE promises (they won't get fsync'd individually but are in the final force)
-                SafeCommitPromise promise;
-                while ((promise = safeCommitPromises.poll()) != null) {
-                    promise.future.complete(null);
-                }
+                // Complete any remaining SAFE promises (they are covered by the final force below)
+                completeSafePromises(null);
                 
                 channel.force(true); // Ensure all data is on disk
                 channel.close();
@@ -520,54 +553,65 @@ public class Wal implements AutoCloseable {
         buffer.putInt(1); // Version
         buffer.putInt(0); // Checksum placeholder
         buffer.putShort((short) 0); // Reserved
-        
-        // Calculate checksum over header (excluding checksum field itself)
         buffer.flip();
-        int checksum = calculateChecksum(buffer);
-        
-        // Rewrite with correct checksum
-        buffer.clear();
-        buffer.put(MAGIC_BYTES);
-        buffer.putInt(1); // Version
-        buffer.putInt(checksum); // Actual checksum
-        buffer.putShort((short) 0); // Reserved
-        buffer.flip();
-        
+
+        // The checksum covers the whole header except its own 4-byte field.
+        buffer.putInt(MAGIC_BYTES.length + 4, computeHeaderChecksum(buffer));
+        buffer.position(0);
+
         channel.position(0);
         channel.write(buffer);
         channel.force(false);
+        // Advance the append position past the header. Without this, the first
+        // flush writes entries at offset 0 and overwrites the magic bytes,
+        // leaving a WAL that cannot be reopened after a crash.
+        position = HEADER_SIZE;
     }
-    
+
+    /**
+     * CRC32 over every header byte except the 4-byte checksum field, so that
+     * writeHeader and validateHeader always agree on the covered range.
+     */
+    private static int computeHeaderChecksum(ByteBuffer header) {
+        CRC32 crc = new CRC32();
+        int checksumOffset = MAGIC_BYTES.length + 4;
+        for (int i = 0; i < HEADER_SIZE; i++) {
+            if (i >= checksumOffset && i < checksumOffset + 4) {
+                continue;
+            }
+            crc.update(header.get(i) & 0xFF);
+        }
+        return (int) crc.getValue();
+    }
+
     private void validateHeader() throws IOException {
         ByteBuffer buffer = ByteBuffer.allocate(HEADER_SIZE);
         channel.position(0);
-        if (channel.read(buffer) < HEADER_SIZE) {
+        if (readFully(buffer) < HEADER_SIZE) {
             throw new IOException("WAL file too small: corrupted header");
         }
         buffer.flip();
-        
+
         byte[] magic = new byte[MAGIC_BYTES.length];
         buffer.get(magic);
-        
+
         if (!java.util.Arrays.equals(MAGIC_BYTES, magic)) {
             throw new IOException("Invalid WAL file: incorrect magic bytes");
         }
-        
+
         int version = buffer.getInt();
         if (version != 1) {
             throw new IOException("Unsupported WAL version: " + version);
         }
-        
-        // Verify checksum
+
         int storedChecksum = buffer.getInt();
-        buffer.flip();
-        int calculatedChecksum = calculateChecksum(buffer);
-        
+        int calculatedChecksum = computeHeaderChecksum(buffer);
+
         if (storedChecksum != calculatedChecksum) {
             throw new IOException("Invalid WAL file: checksum mismatch");
         }
     }
-    
+
     private ByteBuffer serializeEntry(WalEntry entry) {
         byte[] tableNameBytes = entry.tableName.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         byte[] keyBytes = entry.key.getBytes(java.nio.charset.StandardCharsets.UTF_8);

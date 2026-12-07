@@ -175,6 +175,58 @@ public class Table {
     }
 
     /**
+     * Inserts a row using the exact row id recorded in the write-ahead log.
+     * <p>
+     * Used only by crash recovery. The regular {@link #insert(Row)} path always
+     * allocates a fresh id, which would break the ids referenced by later
+     * UPDATE/DELETE entries of the same replayed transaction and make recovery
+     * non-idempotent. If a row with the same id already exists it is replaced,
+     * so replaying the same WAL entries twice is harmless.
+     * </p>
+     *
+     * @param rowId the id to store the row under
+     * @param rowValues the column values of the row
+     */
+    public void insertWithId(long rowId, Map<String, Object> rowValues) throws IOException {
+        synchronized (lock) {
+            Map<String, Object> values = new HashMap<>(rowValues);
+            for (Column col : columns) {
+                if (col.isPrimaryKey() && col.getType() == DataType.INT) {
+                    if (!values.containsKey(col.getName()) || values.get(col.getName()) == null) {
+                        values.put(col.getName(), (int) rowId);
+                    }
+                    break;
+                }
+            }
+
+            Row existing = data.remove(rowId);
+            if (existing != null) {
+                invalidateCache(rowId);
+                for (Map.Entry<String, String> entry : columnToIndex.entrySet()) {
+                    Object oldVal = existing.get(entry.getKey());
+                    if (oldVal != null) {
+                        indexes.get(entry.getValue()).delete((Comparable) oldVal, rowId);
+                    }
+                }
+            }
+
+            Row newRow = new Row(rowId, values);
+            data.put(rowId, newRow);
+            for (Map.Entry<String, String> entry : columnToIndex.entrySet()) {
+                Object val = newRow.get(entry.getKey());
+                if (val != null) {
+                    indexes.get(entry.getValue()).insert((Comparable) val, rowId);
+                }
+            }
+            if (rowId >= nextRowId) {
+                nextRowId = rowId + 1;
+            }
+
+            versionManager.createVersion(rowId, values, false, null);
+        }
+    }
+
+    /**
      * Get a row by ID with L1/L2 cache optimization.
      * Cache lookup order: L1 (thread-local) → L2 (shared) → backing store
      * Updates both caches on hit/miss for optimal future access.

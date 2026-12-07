@@ -74,19 +74,28 @@ public class DeskDB implements AutoCloseable {
         // Determinar ruta del WAL (mismo directorio que el archivo .deskdb)
         Path walPath = dbPath.resolveSibling(dbPath.getFileName().toString() + ".wal");
         
-        // Initialize WAL FIRST before recovery to avoid NPE
-        this.wal = Wal.open(walPath);
+        // Initialize WAL FIRST before recovery to avoid NPE. A corrupt or
+        // unreadable WAL must not block opening an otherwise valid database:
+        // quarantine it for inspection and continue with a fresh WAL, since an
+        // unparseable WAL cannot be replayed anyway.
+        try {
+            this.wal = Wal.open(walPath);
+        } catch (IOException walError) {
+            Path quarantine = walPath.resolveSibling(
+                    walPath.getFileName().toString() + ".corrupt-" + System.currentTimeMillis());
+            logger.error("WAL at {} is unreadable ({}); moving it to {} and starting a fresh WAL",
+                    walPath.toAbsolutePath(), walError.getMessage(), quarantine.getFileName());
+            try {
+                Files.move(walPath, quarantine, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException moveError) {
+                Files.deleteIfExists(walPath);
+            }
+            this.wal = Wal.open(walPath);
+        }
         
         if (Files.exists(dbPath)) {
             try {
                 loadFromFile();
-                
-                // Recuperar desde WAL si existe
-                try {
-                    Transaction.recover(this, walPath);
-                } catch (Exception e) {
-                    logger.warn("Recovery failed: {}", e.getMessage());
-                }
             } catch (IOException e) {
                 logger.error("Error loading existing data from {}: {}", dbPath.toAbsolutePath(), e.getMessage());
                 // Close WAL and rethrow to prevent opening a corrupted database
@@ -103,6 +112,22 @@ public class DeskDB implements AutoCloseable {
             }
             // No guardar inmediatamente, el primer checkpoint o close lo hará
             // Esto evita errores cuando dbPath es un directorio temporal
+        }
+
+        // Replay committed-but-not-checkpointed transactions from the WAL.
+        // This runs even when the .deskdb file is absent: the schema is now
+        // persisted on createTable, so the tables needed to replay into are
+        // available, and committed data survives a crash before the first
+        // checkpoint.
+        if (Files.exists(walPath)) {
+            try {
+                int applied = Transaction.recover(this, walPath);
+                if (applied > 0) {
+                    checkpointAfterRecovery();
+                }
+            } catch (Exception e) {
+                logger.warn("Recovery failed: {}", e.getMessage());
+            }
         }
         
         // Initialize ObjectStore AFTER loading data to ensure proper order
@@ -254,6 +279,15 @@ public class DeskDB implements AutoCloseable {
                 }
             }
             
+            // Persist the schema immediately. Without this, a crash between the
+            // first commit and the first close()/checkpoint leaves a WAL with
+            // data but no table definitions to replay it into, silently losing
+            // committed transactions. Writing the (empty) schema is cheap and
+            // makes committed WAL entries recoverable on the next startup.
+            if (!inMemoryOnly) {
+                saveToFile();
+            }
+
             logger.info("Tabla '{}' creada con {} columnas", tableName, columns.length);
             return table;
         } finally {
@@ -275,6 +309,15 @@ public class DeskDB implements AutoCloseable {
             throw new IllegalStateException("La tabla '" + tableName + "' no existe");
         }
         return table;
+    }
+
+    /**
+     * Looks up a table without throwing when it is absent.
+     * Recovery uses this because a WAL may reference tables that no longer
+     * exist; a single missing table must not abort the whole replay.
+     */
+    Table getTableOrNull(String tableName) {
+        return catalogManager.getTable(tableName);
     }
 
     /**
@@ -316,6 +359,23 @@ public class DeskDB implements AutoCloseable {
         }
     }
     
+    /**
+     * Persists the state reconstructed by WAL recovery and then truncates the
+     * WAL. Order matters: the main file must be durable before the WAL entries
+     * are discarded, otherwise a crash in between would lose the replayed data.
+     * Replaying the same entries again is also safe because recovery now
+     * preserves row ids, making every replayed operation idempotent.
+     */
+    private void checkpointAfterRecovery() throws IOException {
+        if (inMemoryOnly || wal == null) {
+            return;
+        }
+        if (hasContentToSave()) {
+            saveToFile();
+        }
+        wal.truncate();
+    }
+
     /**
      * Obtiene el WAL de la base de datos.
      * <p><strong>Nota:</strong> en modo in-memory no existe WAL y este método
