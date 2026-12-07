@@ -234,19 +234,34 @@ public class Transaction implements AutoCloseable {
         } else {
             // If rowId is 0, it's a new insert - assign unique ID
             if (rowId == 0) {
+                Table table = db.isClosed() ? null : db.getTable(tableName);
                 long nextId = nextRowIds.computeIfAbsent(tableName, k -> {
                     // Use Table's nextRowId for consistency with direct inserts
                     long startId = 1L;
-                    if (!db.isClosed()) {
-                        Table table = db.getTable(tableName);
-                        if (table != null) {
-                            // Get current max from table's internal counter
-                            startId = table.getNextRowId();
-                        }
+                    if (table != null) {
+                        // Get current max from table's internal counter
+                        startId = table.getNextRowId();
                     }
                     return startId;
                 });
-                Row newRow = new Row(nextId, row.getValues());
+
+                // Match Table.insert: an INT primary key left null is
+                // auto-generated from the row id. Without this, inserts made
+                // through the transaction/InsertBuilder path stored a null
+                // primary key, so rows could not be looked up by id.
+                Map<String, Object> values = new HashMap<>(row.getValues());
+                if (table != null) {
+                    for (Column col : table.getColumns()) {
+                        if (col.isPrimaryKey() && col.getType() == DataType.INT) {
+                            if (values.get(col.getName()) == null) {
+                                values.put(col.getName(), (int) nextId);
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                Row newRow = new Row(nextId, values);
                 changes.put(nextId, newRow);
                 opTypeMap.put(nextId, OperationType.INSERT);
                 nextRowIds.put(tableName, nextId + 1);
@@ -254,11 +269,8 @@ public class Transaction implements AutoCloseable {
                 // CRITICAL: Reserve the id in the table's counter immediately so
                 // concurrent direct inserts (Table.insert) never hand out a rowId
                 // already claimed by this pending transactional insert.
-                if (!db.isClosed()) {
-                    Table table = db.getTable(tableName);
-                    if (table != null) {
-                        table.ensureNextRowIdAtLeast(nextId + 1);
-                    }
+                if (table != null) {
+                    table.ensureNextRowIdAtLeast(nextId + 1);
                 }
             } else {
                 // Check if this is an INSERT or UPDATE based on whether the row exists in the table
