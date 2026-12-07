@@ -144,6 +144,42 @@ public class Table {
         return (idxName != null) ? indexes.get(idxName) : null;
     }
 
+    /**
+     * Repairs the in-memory state after rows were loaded straight into the
+     * backing map by {@code DeskDB.loadFromFile}. That path bypasses
+     * {@link #insert(Row)}, so the indexes created by the constructor stay
+     * empty and {@code nextRowId} stays at 1. Without this repair,
+     * index-backed queries silently return no rows and the next insert reuses
+     * an existing row id, overwriting that row.
+     */
+    public void rebuildIndexesAfterLoad() {
+        synchronized (lock) {
+            for (Map.Entry<String, String> entry : columnToIndex.entrySet()) {
+                BTree btree = indexes.get(entry.getValue());
+                if (btree == null) {
+                    continue;
+                }
+                btree.clear();
+                for (Row row : data.values()) {
+                    Object val = row.get(entry.getKey());
+                    if (val != null) {
+                        btree.insert((Comparable) val, row.getRowId());
+                    }
+                }
+            }
+
+            long maxRowId = 0;
+            for (long rowId : data.keySet()) {
+                if (rowId > maxRowId) {
+                    maxRowId = rowId;
+                }
+            }
+            if (maxRowId >= nextRowId) {
+                nextRowId = maxRowId + 1;
+            }
+        }
+    }
+
     public void insert(Row row) throws IOException {
         synchronized (lock) {
             // Auto-generate ID for primary key column if null

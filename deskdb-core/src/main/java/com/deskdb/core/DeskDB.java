@@ -802,6 +802,14 @@ public class DeskDB implements AutoCloseable {
                     }
                 }
                 
+                // Rows were inserted directly into the backing maps, bypassing
+                // Table.insert: repair indexes and the row-id counter so queries
+                // and subsequent inserts behave as if the data had been inserted
+                // normally.
+                for (Table table : catalogManager.getAllTables()) {
+                    table.rebuildIndexesAfterLoad();
+                }
+
                 logger.info("Data loaded from file: {} tables processed", catalogManager.getAllTables().size());
                 
                 in.close();
