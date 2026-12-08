@@ -113,6 +113,26 @@ public class Row {
             return add(new Filter(fieldName, Filter.Operator.BETWEEN, from, to));
         }
 
+        public LambdaFieldCondition like(String pattern) {
+            return add(new Filter(fieldName, Filter.Operator.LIKE, pattern));
+        }
+
+        public LambdaFieldCondition in(Object... values) {
+            return add(new Filter(fieldName, Filter.Operator.IN, Arrays.asList(values)));
+        }
+
+        public LambdaFieldCondition in(Collection<?> values) {
+            return add(new Filter(fieldName, Filter.Operator.IN, new ArrayList<>(values)));
+        }
+
+        public LambdaFieldCondition isNull() {
+            return add(new Filter(fieldName, Filter.Operator.IS_NULL, null));
+        }
+
+        public LambdaFieldCondition isNotNull() {
+            return add(new Filter(fieldName, Filter.Operator.IS_NOT_NULL, null));
+        }
+
         /**
          * Returns the boolean result of the accumulated conditions.
          * This allows LambdaFieldCondition to be used as a Predicate<Row>.

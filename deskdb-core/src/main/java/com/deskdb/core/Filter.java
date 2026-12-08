@@ -14,7 +14,7 @@ public class Filter {
     private List<Filter> children; // Para condiciones anidadas
     private Predicate<Row> lambdaPredicate; // Para filtros basados en lambda
     
-    public enum Operator { EQ, GT, LT, GTE, LTE, NEQ, NE, BETWEEN, ALL }
+public enum Operator { EQ, GT, LT, GTE, LTE, NEQ, NE, BETWEEN, LIKE, IN, IS_NULL, IS_NOT_NULL, ALL }
     public enum LogicalOperator { AND, OR, NONE }
 
     public Filter(String column, Operator operator, Object value) {
@@ -102,21 +102,32 @@ public class Filter {
         }
         
         // Filtro simple - validar que tenga columna válida
+        if (operator == Operator.IS_NULL) {
+            return !row.containsKey(column) || row.get(column) == null;
+        }
+        if (operator == Operator.IS_NOT_NULL) {
+            return row.containsKey(column) && row.get(column) != null;
+        }
         if (column == null || operator == Operator.ALL) return true;
         if (!row.containsKey(column)) return false;
         Object rowValue = row.get(column);
         switch (operator) {
             case EQ: return safeEquals(rowValue, value);
-            case NEQ: 
+            case NEQ:
             case NE: return !safeEquals(rowValue, value);
             case GT: return safeCompare(rowValue, value) > 0;
             case LT: return safeCompare(rowValue, value) < 0;
             case GTE: return safeCompare(rowValue, value) >= 0;
             case LTE: return safeCompare(rowValue, value) <= 0;
-            case BETWEEN: 
-                return value2 != null && 
-                       safeCompare(rowValue, value) >= 0 && 
+            case BETWEEN:
+                return value2 != null &&
+                       safeCompare(rowValue, value) >= 0 &&
                        safeCompare(rowValue, value2) <= 0;
+            case LIKE: return likeMatch(rowValue, value);
+            case IN: return inMatch(rowValue, value);
+            case IS_NULL:
+            case IS_NOT_NULL:
+                return true; // handled above
             case ALL: return true;
             default: return false;
         }
@@ -130,6 +141,39 @@ public class Filter {
         return matches(row.getValues()); 
     }
     
+    private boolean likeMatch(Object rowValue, Object pattern) {
+        if (rowValue == null || pattern == null) return false;
+        StringBuilder regex = new StringBuilder();
+        for (char c : pattern.toString().toCharArray()) {
+            if (c == '%') {
+                regex.append(".*");
+            } else if (c == '_') {
+                regex.append('.');
+            } else {
+                regex.append(java.util.regex.Pattern.quote(String.valueOf(c)));
+            }
+        }
+        return rowValue.toString().matches(regex.toString());
+    }
+
+    private boolean inMatch(Object rowValue, Object candidates) {
+        if (rowValue == null || candidates == null) return false;
+        if (candidates instanceof java.util.Collection<?> collection) {
+            for (Object candidate : collection) {
+                if (safeEquals(rowValue, candidate)) return true;
+            }
+            return false;
+        }
+        if (candidates instanceof Object[] array) {
+            for (Object candidate : array) {
+                if (safeEquals(rowValue, candidate)) return true;
+            }
+            return false;
+        }
+        return safeEquals(rowValue, candidates);
+    }
+
+
     private boolean safeEquals(Object a, Object b) {
         if (a == null && b == null) return true;
         if (a == null || b == null) return false;
