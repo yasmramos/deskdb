@@ -6,10 +6,12 @@ import com.deskdb.storage.Wal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -930,8 +932,8 @@ public class DeskDB implements AutoCloseable {
             // ATOMIC WRITE: Stream directly to temp file (no ByteArrayOutputStream to avoid OOM)
             Path tempPath = dbPath.resolveSibling(dbPath.getFileName().toString() + ".tmp");
             
-            try (DataOutputStream out = new DataOutputStream(
-                    Files.newOutputStream(tempPath))) {
+            try (FileOutputStream fos = new FileOutputStream(tempPath.toFile());
+                 DataOutputStream out = new DataOutputStream(new BufferedOutputStream(fos))) {
                 
                 // Cabecera de formato: magic + versión. Establece un contrato explícito
                 // para el archivo .deskdb y permite detectar corrupción/incompatibilidad
@@ -994,12 +996,18 @@ public class DeskDB implements AutoCloseable {
                         }
                     }
                 }
+                out.flush();
+                fos.getChannel().force(true);
             }
             
             // Atomically replace the original file with the temp file
             Files.move(tempPath, dbPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING, 
                       java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             
+            // The rename must be durable too, otherwise a crash can bring back
+            // the old file after the WAL has already been truncated.
+            fsyncDirectory(dbPath.getParent());
+
             logger.debug("Database saved atomically to {}", dbPath);
         } catch (IOException e) {
             // Clean up temp file if it exists
@@ -1017,6 +1025,24 @@ public class DeskDB implements AutoCloseable {
         }
     }
     
+    /**
+     * Forces the directory entry that contains {@code dbPath} to stable storage.
+     * Renaming a file is atomic, but on POSIX systems the rename is only durable
+     * after the parent directory is fsynced. Unsupported platforms (e.g. Windows,
+     * where directories cannot be opened as channels) are ignored.
+     */
+    private void fsyncDirectory(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (java.nio.channels.FileChannel channel =
+                     java.nio.channels.FileChannel.open(dir, java.nio.file.StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (IOException | UnsupportedOperationException e) {
+            logger.debug("Directory fsync not supported for {}: {}", dir, e.getMessage());
+        }
+    }
+
     private void writeValue(DataOutputStream out, Object value) throws IOException {
         if (value == null) {
             // Write NULL marker
