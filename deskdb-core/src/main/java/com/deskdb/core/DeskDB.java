@@ -626,25 +626,30 @@ public class DeskDB implements AutoCloseable {
         if (!catalogManager.hasTable(tableName)) {
             throw new IllegalStateException("No se puede crear el índice: la tabla '" + tableName + "' no existe");
         }
+        Table table = catalogManager.getTable(tableName);
+        if (table == null) {
+            throw new IllegalStateException("No se puede crear el índice: la tabla '" + tableName + "' no existe");
+        }
+
+        // Register the index on the Table so the query planner can use it and
+        // every insert/update/delete keeps it in sync. Table.createIndex()
+        // also populates it from the rows that already exist.
+        String previousIndexName = table.getIndexName(columnName);
+        table.createIndex(indexName, columnName);
+
         Map<String, BTree<?, ?>> tableIndexes = getIndexMap(tableName);
         if (tableIndexes == null) {
-            // Registrar el mapa en el catálogo para que el índice sea visible y persistente
+            // Registrar el mapa en el catálogo para que el índice sea visible
             tableIndexes = new java.util.concurrent.ConcurrentHashMap<>();
             catalogManager.registerIndex(tableName, tableIndexes);
         }
-        BTree<K, Long> btree = new BTree<>(indexName);
-        tableIndexes.put(indexName, btree);
-        
-        // Index existing data
-        Table table = catalogManager.getTable(tableName);
-        if (table != null) {
-            for (Row row : table.select(null)) {
-                Object value = row.get(columnName);
-                if (value != null) {
-                    btree.insert((K) value, row.getRowId());
-                }
-            }
+        // Share the same BTree instance: db.getIndex() then sees live data
+        // instead of a stale snapshot taken at creation time.
+        if (previousIndexName != null && !previousIndexName.equals(indexName)) {
+            tableIndexes.remove(previousIndexName);
         }
+        tableIndexes.put(indexName, table.getIndex(columnName));
+
         logger.info("Index '{}' created on table '{}' for column '{}' (unique={})", indexName, tableName, columnName, unique);
     }
 

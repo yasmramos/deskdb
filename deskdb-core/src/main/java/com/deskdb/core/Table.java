@@ -144,6 +144,11 @@ public class Table {
         return (idxName != null) ? indexes.get(idxName) : null;
     }
 
+    /** Name of the index currently backing {@code columnName}, or null. */
+    public String getIndexName(String columnName) {
+        return columnToIndex.get(columnName);
+    }
+
     /**
      * Repairs the in-memory state after rows were loaded straight into the
      * backing map by {@code DeskDB.loadFromFile}. That path bypasses

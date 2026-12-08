@@ -127,4 +127,19 @@ public class BTreeTest {
         BTree<Integer, String> tree = new BTree<>("myIndex");
         assertEquals("myIndex", tree.getName());
     }
+
+    @Test
+    public void testSearchReturnsAllDuplicateKeys() {
+        BTree<Integer, Long> tree = new BTree<>("dup", 3);
+        for (long i = 1; i <= 10; i++) {
+            tree.insert(30, i);
+        }
+        for (long i = 11; i <= 15; i++) {
+            tree.insert(40, i);
+        }
+
+        assertEquals(10, tree.search(30).size());
+        assertEquals(10, tree.rangeSearch(30, 30).size());
+        assertEquals(15, tree.rangeSearch(30, 40).size());
+    }
 }
