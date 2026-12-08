@@ -37,6 +37,7 @@ public class Table {
     final Map<Long, Row> data = new java.util.TreeMap<>();
     private final Map<String, BTree> indexes = new HashMap<>();
     private final Map<String, String> columnToIndex = new HashMap<>();
+    private final Set<String> uniqueColumns = new HashSet<>();
     private long nextRowId = 1;
     private final Object lock = new Object();
     private DeskDB db;
@@ -92,7 +93,9 @@ public class Table {
         
         for (Column col : columns) {
             if (col.isPrimaryKey()) {
-                createIndex("pk_" + name, col.getName());
+                createIndex("pk_" + name, col.getName(), col.isUnique());
+            } else if (col.isUnique()) {
+                createIndex("uk_" + name + "_" + col.getName(), col.getName(), true);
             }
         }
     }
@@ -120,17 +123,50 @@ public class Table {
     }
 
     public void createIndex(String indexName, String columnName) {
+        createIndex(indexName, columnName, false);
+    }
+
+    /**
+     * Creates (or replaces) the index on {@code columnName}. When {@code unique}
+     * is true the column is registered as a unique constraint and existing rows
+     * are validated first.
+     */
+    public void createIndex(String indexName, String columnName, boolean unique) {
         if (!hasColumn(columnName)) {
             throw new IllegalArgumentException("Columna no existe: " + columnName);
         }
-        BTree btree = new BTree(indexName, 4);
-        indexes.put(indexName, btree);
-        columnToIndex.put(columnName, indexName);
-        
-        for (Row row : data.values()) {
-            Object val = row.get(columnName);
-            if (val != null) {
-                btree.insert((Comparable) val, row.getRowId());
+        synchronized (lock) {
+            if (unique) {
+                Set<Object> seen = new HashSet<>();
+                for (Row row : data.values()) {
+                    Object value = row.get(columnName);
+                    if (value != null && !seen.add(value)) {
+                        throw new UniqueConstraintViolationException(
+                                "Cannot create unique index '" + indexName + "' on column '"
+                                        + columnName + "': duplicate value " + value);
+                    }
+                }
+                uniqueColumns.add(columnName);
+            }
+
+            // An index name maps to exactly one column and a column has at most
+            // one index; drop stale mappings so the maintenance loops never
+            // write the wrong values into this BTree.
+            String previousForColumn = columnToIndex.remove(columnName);
+            if (previousForColumn != null && !previousForColumn.equals(indexName)) {
+                indexes.remove(previousForColumn);
+            }
+            columnToIndex.entrySet().removeIf(e -> e.getValue().equals(indexName));
+
+            BTree btree = new BTree(indexName, 4);
+            indexes.put(indexName, btree);
+            columnToIndex.put(columnName, indexName);
+
+            for (Row row : data.values()) {
+                Object value = row.get(columnName);
+                if (value != null) {
+                    btree.insert((Comparable) value, row.getRowId());
+                }
             }
         }
     }
@@ -147,6 +183,108 @@ public class Table {
     /** Name of the index currently backing {@code columnName}, or null. */
     public String getIndexName(String columnName) {
         return columnToIndex.get(columnName);
+    }
+
+    /** Column -> index name map of the indexes currently registered here. */
+    public Map<String, String> getIndexColumns() {
+        return Collections.unmodifiableMap(columnToIndex);
+    }
+
+    public boolean isUniqueColumn(String columnName) {
+        return uniqueColumns.contains(columnName);
+    }
+
+    /** True when the column is a primary key or declared UNIQUE in the schema. */
+    public boolean isDeclaredKeyColumn(String columnName) {
+        for (Column column : columns) {
+            if (column.getName().equals(columnName)) {
+                return column.isPrimaryKey() || column.isUnique();
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkUnique(Map<String, Object> values, Long excludeRowId) {
+        for (String column : uniqueColumns) {
+            Object value = values.get(column);
+            if (value == null) {
+                continue;
+            }
+            BTree index = getIndex(column);
+            if (index == null) {
+                continue;
+            }
+            for (Long rowId : (List<Long>) index.search((Comparable) value)) {
+                if (excludeRowId == null || !excludeRowId.equals(rowId)) {
+                    throw new UniqueConstraintViolationException(
+                            "Unique constraint violated on column '" + column + "': value " + value);
+                }
+            }
+        }
+    }
+
+    /**
+     * Validates a transaction batch against the unique constraints without
+     * touching any data, so a violation aborts the commit before the WAL is
+     * written or any row is changed.
+     */
+    void validateBatch(Map<Long, Row> changes, Map<Long, OperationType> opTypeMap) {
+        if (uniqueColumns.isEmpty() || changes.isEmpty()) {
+            return;
+        }
+        synchronized (lock) {
+            Map<String, Map<Object, Long>> planned = new HashMap<>();
+            for (String column : uniqueColumns) {
+                Map<Object, Long> values = new HashMap<>();
+                for (Row row : data.values()) {
+                    Object value = row.get(column);
+                    if (value != null) {
+                        values.put(value, row.getRowId());
+                    }
+                }
+                planned.put(column, values);
+            }
+
+            // Rows deleted or updated in this batch leave their old entries.
+            for (Map.Entry<Long, Row> entry : changes.entrySet()) {
+                long rowId = entry.getKey();
+                OperationType opType = opTypeMap.getOrDefault(rowId, OperationType.UPDATE);
+                if (entry.getValue() == null || opType == OperationType.UPDATE) {
+                    Row old = data.get(rowId);
+                    if (old != null) {
+                        for (String column : uniqueColumns) {
+                            Object value = old.get(column);
+                            if (value != null) {
+                                planned.get(column).remove(value, rowId);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // New values must not collide with the remaining rows or each other.
+            for (Map.Entry<Long, Row> entry : changes.entrySet()) {
+                Row newRow = entry.getValue();
+                if (newRow == null) {
+                    continue;
+                }
+                long rowId = entry.getKey();
+                for (String column : uniqueColumns) {
+                    Object value = newRow.get(column);
+                    if (value == null) {
+                        continue;
+                    }
+                    Map<Object, Long> values = planned.get(column);
+                    Long existing = values.get(value);
+                    if (existing != null && !existing.equals(rowId)) {
+                        throw new UniqueConstraintViolationException(
+                                "Unique constraint violated on column '" + column + "': value " + value);
+                    }
+                    values.put(value, rowId);
+                }
+            }
+        }
     }
 
     /**
@@ -198,6 +336,7 @@ public class Table {
                 }
             }
             
+            checkUnique(values, null);
             long rowId = nextRowId++;
             Row newRow = new Row(rowId, values);
             data.put(rowId, newRow);
@@ -468,6 +607,7 @@ public class Table {
             
             Map<String, Object> newValues = new HashMap<>(oldRow.getValues());
             newValues.putAll(values);
+            checkUnique(newValues, rowId);
             Row newRow = new Row(rowId, newValues);
             data.put(rowId, newRow);
             

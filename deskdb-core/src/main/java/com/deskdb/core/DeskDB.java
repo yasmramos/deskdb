@@ -635,7 +635,7 @@ public class DeskDB implements AutoCloseable {
         // every insert/update/delete keeps it in sync. Table.createIndex()
         // also populates it from the rows that already exist.
         String previousIndexName = table.getIndexName(columnName);
-        table.createIndex(indexName, columnName);
+        table.createIndex(indexName, columnName, unique);
 
         Map<String, BTree<?, ?>> tableIndexes = getIndexMap(tableName);
         if (tableIndexes == null) {
