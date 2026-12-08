@@ -15,6 +15,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,7 +35,8 @@ public class DeskDB implements AutoCloseable {
     // Cabecera de formato: magic (4 bytes ASCII "DESK") + version (2 bytes).
     // Sin cabecera se asume formato legacy v0 (solo lectura de compatibilidad).
     static final int MAGIC = 0x4445534B; // "DESK"
-    static final short FORMAT_VERSION = 1;
+    static final short FORMAT_VERSION = 2;
+    static final short MIN_FORMAT_VERSION = 1;
 
     // Códigos de tipo EXPLÍCITOS y estables por contrato. NO usar ordinal() del enum:
     // reordenar o insertar constantes en DataType rompería todas las BD existentes.
@@ -731,12 +733,13 @@ public class DeskDB implements AutoCloseable {
                 
                 // Detectar formato por CABECERA (magic + version), no por heurísticas.
                 boolean legacy;
+                short version = 0;
                 int firstInt = in.readInt();
                 if (firstInt == MAGIC) {
-                    short version = in.readShort();
-                    if (version != FORMAT_VERSION) {
+                    version = in.readShort();
+                    if (version < MIN_FORMAT_VERSION || version > FORMAT_VERSION) {
                         throw new IOException("Versión de formato .deskdb no soportada: " + version +
-                                " (esta build soporta v" + FORMAT_VERSION + ")");
+                                " (esta build soporta v" + MIN_FORMAT_VERSION + "..v" + FORMAT_VERSION + ")");
                     }
                     legacy = false;
                 } else {
@@ -780,6 +783,17 @@ public class DeskDB implements AutoCloseable {
                     catalogManager.registerIndex(tableName, new java.util.concurrent.ConcurrentHashMap<>());
                 }
                 
+                // v2: index definitions. They are applied after the rows are
+                // loaded so the B-trees are populated from the actual data.
+                List<IndexDefinition> indexDefinitions = new ArrayList<>();
+                if (version >= 2) {
+                    int indexCount = in.readInt();
+                    for (int i = 0; i < indexCount; i++) {
+                        indexDefinitions.add(new IndexDefinition(
+                                in.readUTF(), in.readUTF(), in.readUTF(), in.readBoolean()));
+                    }
+                }
+
                 // Read data from each table directly (matches write format)
                 while (in.available() >= 2) { // readUTF necesita al menos 2 bytes (longitud)
                     String tableName = in.readUTF();
@@ -815,6 +829,22 @@ public class DeskDB implements AutoCloseable {
                 // normally.
                 for (Table table : catalogManager.getAllTables()) {
                     table.rebuildIndexesAfterLoad();
+                }
+
+                // Re-create the persisted secondary indexes now that the rows
+                // are in place, so their B-trees are populated.
+                for (IndexDefinition def : indexDefinitions) {
+                    if (catalogManager.getTable(def.table) == null) {
+                        logger.warn("Index '{}' references missing table '{}', skipping",
+                                def.index, def.table);
+                        continue;
+                    }
+                    try {
+                        createIndex(def.table, def.index, def.column, def.unique);
+                    } catch (Exception e) {
+                        logger.warn("Failed to restore index '{}' on table '{}': {}",
+                                def.index, def.table, e.getMessage());
+                    }
                 }
 
                 logger.info("Data loaded from file: {} tables processed", catalogManager.getAllTables().size());
@@ -924,6 +954,39 @@ public class DeskDB implements AutoCloseable {
      * Public for ObjectStore access.
      * @throws IOException if there is an IO error
      */
+    private List<IndexDefinition> collectIndexDefinitions() {
+        List<IndexDefinition> definitions = new ArrayList<>();
+        for (Table table : catalogManager.getAllTables()) {
+            for (Map.Entry<String, String> entry : table.getIndexColumns().entrySet()) {
+                String column = entry.getKey();
+                if (table.isDeclaredKeyColumn(column)) {
+                    continue; // PK/UNIQUE indexes are recreated from the schema
+                }
+                definitions.add(new IndexDefinition(
+                        table.getName(), entry.getValue(), column, table.isUniqueColumn(column)));
+            }
+        }
+        definitions.sort(java.util.Comparator
+                .comparing((IndexDefinition d) -> d.table)
+                .thenComparing(d -> d.column)
+                .thenComparing(d -> d.index));
+        return definitions;
+    }
+
+    private static final class IndexDefinition {
+        final String table;
+        final String index;
+        final String column;
+        final boolean unique;
+
+        IndexDefinition(String table, String index, String column, boolean unique) {
+            this.table = table;
+            this.index = index;
+            this.column = column;
+            this.unique = unique;
+        }
+    }
+
     public void saveToFile() throws IOException {
         // Don't save if in-memory-only mode
         if (inMemoryOnly) {
@@ -974,6 +1037,17 @@ public class DeskDB implements AutoCloseable {
                     }
                 }
                 
+                // Index definitions (v2). They are re-created after the rows are
+                // loaded so the B-trees are populated from the actual data.
+                List<IndexDefinition> indexDefinitions = collectIndexDefinitions();
+                out.writeInt(indexDefinitions.size());
+                for (IndexDefinition def : indexDefinitions) {
+                    out.writeUTF(def.table);
+                    out.writeUTF(def.index);
+                    out.writeUTF(def.column);
+                    out.writeBoolean(def.unique);
+                }
+
                 // Save data from each table directly to file (streaming, no intermediate buffer)
                 for (Table table : catalogManager.getAllTables()) {
                     Map<Long, Row> tableData = getTableData(table);
