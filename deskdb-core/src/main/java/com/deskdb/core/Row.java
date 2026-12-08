@@ -61,87 +61,120 @@ public class Row {
     public class LambdaFieldCondition implements Predicate<com.deskdb.core.Row> {
         protected final Row row;
         protected final String fieldName;
-        private boolean hasFailed = false;
-        
+        private final Expression expression;
+        private boolean pendingOr;
+
         public LambdaFieldCondition(Row row, String fieldName) {
+            this(row, fieldName, new Expression(), false);
+        }
+
+        protected LambdaFieldCondition(Row row, String fieldName, Expression expression, boolean pendingOr) {
             this.row = row;
             this.fieldName = fieldName;
+            this.expression = expression;
+            this.pendingOr = pendingOr;
         }
-        
+
         public String getFieldName() {
             return fieldName;
         }
-        
+
+        private LambdaFieldCondition add(Filter filter) {
+            expression.add(filter, pendingOr);
+            pendingOr = false;
+            return this;
+        }
+
         public LambdaFieldCondition eq(Object value) {
-            Object fieldValue = row.get(fieldName);
-            if (value == null ? fieldValue != null : !value.equals(fieldValue)) {
-                hasFailed = true;
-            }
-            return this;
+            return add(new Filter(fieldName, Filter.Operator.EQ, value));
         }
-        
+
         public LambdaFieldCondition ne(Object value) {
-            Object fieldValue = row.get(fieldName);
-            if (value == null ? fieldValue == null : value.equals(fieldValue)) {
-                hasFailed = true;
-            }
-            return this;
+            return add(new Filter(fieldName, Filter.Operator.NE, value));
         }
-        
+
         public LambdaFieldCondition gt(Object value) {
-            Object fieldValue = row.get(fieldName);
-            if (fieldValue == null || !isGreaterThan(fieldValue, value)) {
-                hasFailed = true;
-            }
-            return this;
+            return add(new Filter(fieldName, Filter.Operator.GT, value));
         }
-        
+
         public LambdaFieldCondition gte(Object value) {
-            Object fieldValue = row.get(fieldName);
-            if (fieldValue == null || !isGreaterThanOrEqual(fieldValue, value)) {
-                hasFailed = true;
-            }
-            return this;
+            return add(new Filter(fieldName, Filter.Operator.GTE, value));
         }
-        
+
         public LambdaFieldCondition lt(Object value) {
-            Object fieldValue = row.get(fieldName);
-            if (fieldValue == null || !isLessThan(fieldValue, value)) {
-                hasFailed = true;
-            }
-            return this;
+            return add(new Filter(fieldName, Filter.Operator.LT, value));
         }
-        
+
         public LambdaFieldCondition lte(Object value) {
-            Object fieldValue = row.get(fieldName);
-            if (fieldValue == null || !isLessThanOrEqual(fieldValue, value)) {
-                hasFailed = true;
-            }
-            return this;
+            return add(new Filter(fieldName, Filter.Operator.LTE, value));
         }
-        
+
+        public LambdaFieldCondition between(Object from, Object to) {
+            return add(new Filter(fieldName, Filter.Operator.BETWEEN, from, to));
+        }
+
         /**
          * Returns the boolean result of the accumulated conditions.
          * This allows LambdaFieldCondition to be used as a Predicate<Row>.
-         * @return true if no conditions have failed, false otherwise
+         * @return true if the accumulated expression matches the row
          */
         @Override
-        public boolean test(com.deskdb.core.Row row) {
-            return !hasFailed;
+        public boolean test(com.deskdb.core.Row ignored) {
+            return getValue();
         }
-        
+
         public boolean getValue() {
-            return !hasFailed;
+            Filter filter = expression.toFilter();
+            return filter == null || filter.apply(row);
         }
-        
-        public LambdaFieldCondition between(Object from, Object to) {
-            Object fieldValue = row.get(fieldName);
-            if (fieldValue == null || !isGreaterThanOrEqual(fieldValue, from) || !isLessThanOrEqual(fieldValue, to)) {
-                hasFailed = true;
-            }
+
+        /**
+         * Converts this condition to a boolean predicate for use in lambda expressions.
+         * @return true if the accumulated expression matches the row
+         */
+        public boolean test() {
+            return getValue();
+        }
+
+        /**
+         * Internal method to check if any condition has failed.
+         * Used by Filter.matches() to determine if the lambda predicate passed.
+         */
+        public boolean hasFailed() {
+            return !getValue();
+        }
+
+        /**
+         * Starts a new condition on another field, joined with AND.
+         */
+        public LambdaFieldCondition and(String fieldName) {
+            return new LambdaFieldCondition(row, fieldName, expression, false);
+        }
+
+        /**
+         * Starts a new condition on another field, joined with OR.
+         */
+        public LambdaFieldCondition or(String fieldName) {
+            return new LambdaFieldCondition(row, fieldName, expression, true);
+        }
+
+        /**
+         * AND operator on the same field: the next condition joins the current
+         * AND group.
+         */
+        public LambdaFieldCondition and() {
+            pendingOr = false;
             return this;
         }
-        
+
+        /**
+         * OR operator on the same field: the next condition starts a new OR group.
+         */
+        public LambdaFieldCondition or() {
+            pendingOr = true;
+            return this;
+        }
+
         @SuppressWarnings("unchecked")
         protected boolean isGreaterThan(Object a, Object b) {
             if (a instanceof Comparable && b instanceof Comparable) {
@@ -153,7 +186,7 @@ public class Row {
             }
             return false;
         }
-        
+
         @SuppressWarnings("unchecked")
         protected boolean isGreaterThanOrEqual(Object a, Object b) {
             if (a instanceof Comparable && b instanceof Comparable) {
@@ -165,7 +198,7 @@ public class Row {
             }
             return false;
         }
-        
+
         @SuppressWarnings("unchecked")
         protected boolean isLessThan(Object a, Object b) {
             if (a instanceof Comparable && b instanceof Comparable) {
@@ -177,7 +210,7 @@ public class Row {
             }
             return false;
         }
-        
+
         @SuppressWarnings("unchecked")
         protected boolean isLessThanOrEqual(Object a, Object b) {
             if (a instanceof Comparable && b instanceof Comparable) {
@@ -189,28 +222,42 @@ public class Row {
             }
             return false;
         }
-        
-        public LambdaFieldCondition and(String fieldName) {
-            // Return a new condition for the new field, but preserve failure state
-            LambdaFieldCondition newCond = new LambdaFieldCondition(row, fieldName);
-            newCond.hasFailed = this.hasFailed;
-            return newCond;
-        }
-        
-        /**
-         * Converts this condition to a boolean predicate for use in lambda expressions.
-         * @return true if no conditions have failed, false otherwise
-         */
-        public boolean test() {
-            return !hasFailed;
+    }
+
+    /**
+     * Builds an AND-grouped / OR-joined filter tree so that AND binds tighter
+     * than OR (SQL precedence). Every condition in one fluent chain shares the
+     * same instance.
+     */
+    private static final class Expression {
+        private final List<List<Filter>> groups = new ArrayList<>();
+        private List<Filter> current;
+
+        void add(Filter filter, boolean startNewOrGroup) {
+            if (startNewOrGroup || current == null) {
+                current = new ArrayList<>();
+                groups.add(current);
+            }
+            current.add(filter);
         }
 
-        /**
-         * Internal method to check if any condition has failed.
-         * Used by Filter.matches() to determine if the lambda predicate passed.
-         */
-        public boolean hasFailed() {
-            return hasFailed;
+        Filter toFilter() {
+            if (groups.isEmpty()) {
+                return null;
+            }
+            List<Filter> children = new ArrayList<>();
+            for (List<Filter> group : groups) {
+                if (group.size() == 1) {
+                    children.add(group.get(0));
+                } else {
+                    children.add(new Filter(Filter.LogicalOperator.AND,
+                            group.toArray(new Filter[0])));
+                }
+            }
+            if (children.size() == 1) {
+                return children.get(0);
+            }
+            return new Filter(Filter.LogicalOperator.OR, children.toArray(new Filter[0]));
         }
     }
 
