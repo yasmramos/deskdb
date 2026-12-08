@@ -1,5 +1,6 @@
 package com.deskdb.query;
 
+import com.deskdb.core.Column;
 import com.deskdb.core.Table;
 import com.deskdb.core.Row;
 import com.deskdb.core.Transaction;
@@ -252,8 +253,9 @@ public class InsertBuilder {
         Transaction transactionToUse = determineTransaction(tx);
         
         try {
-            if (ignoreDuplicates && uniqueColumns != null) {
-                executeWithDuplicateCheck(transactionToUse);
+            String[] duplicateKeys = ignoreDuplicates ? resolveUniqueColumns(transactionToUse) : null;
+            if (duplicateKeys != null && duplicateKeys.length > 0) {
+                executeWithDuplicateCheck(transactionToUse, duplicateKeys, uniqueColumns != null);
             } else {
                 executeStandardInsert(transactionToUse);
             }
@@ -304,7 +306,7 @@ public class InsertBuilder {
     /**
      * Executes insert with duplicate key checking.
      */
-    private void executeWithDuplicateCheck(Transaction transactionToUse) throws Exception {
+    private void executeWithDuplicateCheck(Transaction transactionToUse, String[] duplicateKeys, boolean compositeKey) throws Exception {
         if (transactionToUse == null && table == null) {
             throw new IllegalStateException("Transaction required for duplicate checking");
         }
@@ -312,7 +314,7 @@ public class InsertBuilder {
         if (transactionToUse != null) {
             // With transaction - check duplicates before inserting
             for (Map<String, Object> values : batchValues) {
-                if (!isDuplicate(transactionToUse, values)) {
+                if (!isDuplicate(transactionToUse, values, duplicateKeys, compositeKey)) {
                     Row row = new Row(0, values);
                     transactionToUse.applyChange(tableName, 0, row);
                 }
@@ -321,7 +323,7 @@ public class InsertBuilder {
             // Auto-commit with duplicate checking
             try (Transaction autoTx = table.getDb().beginTransaction()) {
                 for (Map<String, Object> values : batchValues) {
-                    if (!isDuplicate(autoTx, values)) {
+                    if (!isDuplicate(autoTx, values, duplicateKeys, compositeKey)) {
                         Row row = new Row(0, values);
                         autoTx.applyChange(table.getName(), 0, row);
                     }
@@ -332,11 +334,76 @@ public class InsertBuilder {
     }
     
     /**
-     * Checks if a row would be a duplicate based on unique columns.
+     * Resolves the columns used for duplicate detection. Explicit
+     * {@link #onDuplicateKey(String...)} columns win; otherwise the table's
+     * primary key and unique columns are used.
      */
-    private boolean isDuplicate(Transaction tx, Map<String, Object> values) {
-        // TODO: Implement duplicate checking logic based on uniqueColumns
-        // For now, returns false to allow all inserts
+    private String[] resolveUniqueColumns(Transaction tx) {
+        if (uniqueColumns != null && uniqueColumns.length > 0) {
+            return uniqueColumns;
+        }
+        Table target = resolveTable(tx);
+        if (target == null) {
+            return null;
+        }
+        List<String> keys = new ArrayList<>();
+        for (Column column : target.getColumns()) {
+            if (column.isPrimaryKey() || column.isUnique()) {
+                keys.add(column.getName());
+            }
+        }
+        return keys.isEmpty() ? null : keys.toArray(new String[0]);
+    }
+
+    private Table resolveTable(Transaction tx) {
+        if (table != null) {
+            return table;
+        }
+        if (tx != null && tableName != null) {
+            return tx.getDb().getTable(tableName);
+        }
+        return null;
+    }
+
+    /**
+     * Checks if a row would be a duplicate on the given columns. A NULL key
+     * never conflicts (SQL unique semantics), so rows with missing keys are
+     * always inserted.
+     */
+    private boolean isDuplicate(Transaction tx, Map<String, Object> values,
+                                String[] duplicateKeys, boolean compositeKey) {
+        String name = table != null ? table.getName() : tableName;
+        try {
+            for (Row existing : tx.select(name, null)) {
+                if (compositeKey) {
+                    // onDuplicateKey(a, b) is one composite key: all must match.
+                    boolean allMatch = true;
+                    for (String key : duplicateKeys) {
+                        Object value = values.get(key);
+                        if (value == null || !Objects.equals(value, existing.get(key))) {
+                            allMatch = false;
+                            break;
+                        }
+                    }
+                    if (allMatch) {
+                        return true;
+                    }
+                } else {
+                    // Derived keys (PK / unique columns) are independent
+                    // constraints: matching any one of them is a duplicate.
+                    for (String key : duplicateKeys) {
+                        Object value = values.get(key);
+                        // NULL never conflicts with anything (SQL semantics).
+                        if (value != null && Objects.equals(value, existing.get(key))) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(
+                    "Failed to check duplicate keys for table " + name, e);
+        }
         return false;
     }
     
