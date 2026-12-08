@@ -147,22 +147,26 @@ public class BTree<K extends Comparable<K>, V> {
     }
     
     private void search(Node node, K key, List<Long> result) {
+        if (node == null) {
+            return;
+        }
         int i = 0;
-        
-        while (i < node.keyCount) {
-            int cmp = key.compareTo((K) node.keys[i]);
-            if (cmp == 0) {
-                // Key found: add the value from this node (works for both leaf and internal nodes)
-                result.add(node.values[i]);
-                return;
-            } else if (cmp < 0) {
-                break;
-            }
+        // Index of the first key >= target.
+        while (i < node.keyCount && key.compareTo((K) node.keys[i]) > 0) {
             i++;
         }
-        
-        if (!node.isLeaf && i < node.keyCount + 1) {
+        // The child to the left of that key can still contain the target.
+        if (!node.isLeaf) {
             search(node.children[i], key, result);
+        }
+        // Collect every occurrence of the key (secondary indexes are not
+        // unique) and the child to the right of each one.
+        while (i < node.keyCount && key.compareTo((K) node.keys[i]) == 0) {
+            result.add(node.values[i]);
+            if (!node.isLeaf) {
+                search(node.children[i + 1], key, result);
+            }
+            i++;
         }
     }
     

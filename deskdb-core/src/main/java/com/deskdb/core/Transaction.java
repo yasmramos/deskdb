@@ -117,6 +117,17 @@ public class Transaction implements AutoCloseable {
         // In a complete implementation, this would verify whether the rows read/modified
         // have changed since the initial snapshot
         
+        // Validate unique constraints before writing the WAL or touching any
+        // table, so a violation aborts the commit without partial state.
+        for (Map.Entry<String, Map<Long, Row>> entry : pendingChanges.entrySet()) {
+            Table table = db.getTable(entry.getKey());
+            if (table != null) {
+                table.validateBatch(entry.getValue(),
+                        operationTypes.getOrDefault(entry.getKey(), new HashMap<>()));
+            }
+        }
+
+
         // Write all pending operations to the WAL before applying changes
         if (wal != null) {
             try {
